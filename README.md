@@ -300,8 +300,8 @@ phase (`phase:3`, `phase:4`) the filter finalizes through
 a well-formed zero-body 444 and may keep the connection alive. Use `drop` when
 the intent is to close the connection regardless of phase.
 
-The logged status matches what the client received whenever the block lands
-before response headers are sent. If a phase-4 rule fires after the headers are
+The status in the error log line matches what the client received whenever the
+block lands before response headers are sent. If a phase-4 rule fires after the headers are
 already on the wire (`coraza_delay_response_headers off`, SSE, or a body larger
 than the delayed-body cap), the client has the origin's status line and the
 connection is cut mid-body; the logs still show the blocking status.
@@ -348,7 +348,9 @@ http {
 
 Since libcoraza 1.8.2, `SecResponseBodyMimeType` adds to the types set by the
 parent instead of replacing them. To set a new list in a location, put
-`SecResponseBodyMimeTypesClear` before it.
+`SecResponseBodyMimeTypesClear` before it. If the parent sets no type, the
+first `SecResponseBodyMimeType` in the location replaces the default list
+(`text/plain text/html`); list those types again to keep them inspected.
 
 Because the parent's rules come first, a directive that Coraza applies while it
 parses the rules only affects the rules that follow it. For example,
