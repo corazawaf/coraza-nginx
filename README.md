@@ -350,6 +350,12 @@ Since libcoraza 1.8.2, `SecResponseBodyMimeType` adds to the types set by the
 parent instead of replacing them. To set a new list in a location, put
 `SecResponseBodyMimeTypesClear` before it.
 
+Because the parent's rules come first, a directive that Coraza applies while it
+parses the rules only affects the rules that follow it. For example,
+`SecRxPreFilter On` in a `location` has no effect on the rules inherited from
+`http` or `server`. Put it at the top of the main rules file, before the rules
+it should apply to (such as the CRS `Include` lines).
+
 Locations that set `coraza off` will not process requests through the WAF,
 regardless of rules inherited from parent contexts.
 
