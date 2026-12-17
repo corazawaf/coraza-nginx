@@ -148,8 +148,9 @@ ngx_http_coraza_process_intervention(ngx_http_coraza_ctx_t *ctx, ngx_http_reques
 	 * site makes `deny,status:444` indistinguishable from `drop` (444 is
 	 * NGX_HTTP_CLOSE) -- accepted, since that is nginx's own meaning of 444.
 	 *
-	 * This is settled BEFORE the status is recorded and logged, so the
-	 * audit record and the "Access denied" line agree with the wire.
+	 * This is settled BEFORE the status is recorded and logged, so
+	 * RESPONSE_STATUS and the "Access denied" line agree with the wire.
+	 * Since coraza v3.8.2 the audit record carries the rule's own status.
 	 *
 	 * `drop` has no wire status at all; 444 is recorded for it rather than
 	 * 0 (which is what an unevaluated transaction looks like), matching
