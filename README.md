@@ -281,15 +281,17 @@ carrying the `Location` header.
 status line, headers or body. On HTTP/2 the teardown is per stream -- the
 stream is reset with `RST_STREAM` while the HTTP/2 connection itself survives.
 
-The audit log follows the wire, not the rule. A `deny,status:200` is recorded
-with `RESPONSE_STATUS` 403 and the error log line reads
-`Access denied with code 403`; the rule id and message in the same record still
-identify which rule blocked. A `drop` has no wire status, so it is recorded as
-444 -- nginx's own convention for "connection closed without response", and the
-value the error log line reports -- rather than 0, which is what an unevaluated
-transaction looks like.
+The nginx error log line and `RESPONSE_STATUS` (as seen by phase-5 rules) follow
+the wire: a `deny,status:200` gives 403, and a `drop`, which has no wire status,
+gives 444, nginx's own convention for "connection closed without response".
 
-`deny,status:444` therefore shares that audit status with `drop`; tell them
+The status in the audit log record depends on the libcoraza version. Since
+libcoraza 1.8.2 (coraza v3.8.2), it is the one the rule asked for: 200 for a
+`deny,status:200`, and 403 for a `drop` without a `status:`. Older versions
+record the same value as the error log line. The rule id and message in the
+record identify which rule blocked in both cases.
+
+`deny,status:444` and `drop` both give 444 in the error log line; tell them
 apart by the rule id. On the wire the two differ by phase: in a request phase
 (`phase:1`, `phase:2`) nginx's `ngx_http_finalize_request()` special-cases 444
 (`NGX_HTTP_CLOSE`) and closes the connection exactly like `drop`; in a response
@@ -298,11 +300,11 @@ phase (`phase:3`, `phase:4`) the filter finalizes through
 a well-formed zero-body 444 and may keep the connection alive. Use `drop` when
 the intent is to close the connection regardless of phase.
 
-The recorded status matches what the client received whenever the block lands
-before response headers are sent. If a phase-4 rule fires after the headers are
+The status in the error log line matches what the client received whenever the
+block lands before response headers are sent. If a phase-4 rule fires after the headers are
 already on the wire (`coraza_delay_response_headers off`, SSE, or a body larger
 than the delayed-body cap), the client has the origin's status line and the
-connection is cut mid-body; the audit record still shows the blocking status.
+connection is cut mid-body; the logs still show the blocking status.
 
 ## Configuration merging
 
@@ -343,6 +345,18 @@ http {
     }
 }
 ```
+
+Since libcoraza 1.8.2, `SecResponseBodyMimeType` adds to the types set by the
+parent instead of replacing them. To set a new list in a location, put
+`SecResponseBodyMimeTypesClear` before it. If the parent sets no type, the
+first `SecResponseBodyMimeType` in the location replaces the default list
+(`text/plain text/html`); list those types again to keep them inspected.
+
+Because the parent's rules come first, a directive that Coraza applies while it
+parses the rules only affects the rules that follow it. For example,
+`SecRxPreFilter On` in a `location` has no effect on the rules inherited from
+`http` or `server`. Put it at the top of the main rules file, before the rules
+it should apply to (such as the CRS `Include` lines).
 
 Locations that set `coraza off` will not process requests through the WAF,
 regardless of rules inherited from parent contexts.

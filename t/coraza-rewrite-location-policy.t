@@ -21,6 +21,9 @@
 # t/coraza-args-post-match.t): `return` finalizes the request in the REWRITE
 # phase. The last case pins that this is unchanged.
 #
+# Since coraza v3.8.2 the audit record carries the status the rule asked for, and
+# a drop without a status asks for 403; the 444 only shows in the error log.
+#
 # The cases encode the table from the PR discussion; one audit log per
 # location, so the log that gains the entry names the policy that applied:
 #
@@ -31,7 +34,7 @@
 #   A phase-1 deny, rewrites to permissive B (c1a)  | 403 from A     | 200 from B
 #   return 403, return 444, redirect, if+set        | one audit      | one audit
 #     (c4a, c4b, c4d, c4c)                          | entry each     | entry each
-#   return 200 / 403 with a phase-1 drop (c4i, c4j) | n/a            | closed, 444
+#   return 200 / 403 with a phase-1 drop (c4i, c4j) | n/a            | closed, 403
 #
 # Every request produces exactly one audit entry on both trees; the counts
 # pin that nothing is logged twice or lost. A subrequest issued by an enabled
@@ -451,7 +454,7 @@ $a = audited('c4i', '/c4i?x=bad');
 is($a->{response} // '', '', 'return 200 + drop: connection closed, nothing sent');
 is_deeply($a->{counts}, { 'c4i-A' => 1 }, 'return 200 + drop: one audit entry');
 is($a->{rule}, '409', 'return 200 + drop: phase-1 drop rule matched');
-is($a->{status}, 444, 'return 200 + drop: audit entry records status 444');
+is($a->{status}, 403, 'return 200 + drop: audit entry records the rule status, 403');
 
 $a = audited('c4i', '/c4i?x=ok');
 like($a->{response}, qr/^HTTP\S+ 200.*c4i$/s, 'return 200 + drop: benign request served');
@@ -461,7 +464,7 @@ $a = audited('c4j', '/c4j?x=bad');
 is($a->{response} // '', '', 'return 403 + drop: connection closed, nothing sent');
 is_deeply($a->{counts}, { 'c4j-A' => 1 }, 'return 403 + drop: one audit entry');
 is($a->{rule}, '410', 'return 403 + drop: phase-1 drop rule matched');
-is($a->{status}, 444, 'return 403 + drop: audit entry records status 444');
+is($a->{status}, 403, 'return 403 + drop: audit entry records the rule status, 403');
 
 $a = audited('c4j', '/c4j?x=ok');
 like($a->{response}, qr/^HTTP\S+ 403/, 'return 403 + drop: benign request gets the 403');
