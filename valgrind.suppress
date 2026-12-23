@@ -244,3 +244,60 @@
    ...
    obj:*/libcoraza.so*
 }
+# nginx thread pools (coraza_thread_pool, SOAK_THREAD_POOL=1): the pool thread
+# hands a finished task back through nginx's done queue, which nginx guards with
+# ngx_spinlock (atomic compare-and-swap plus memory barriers) and an eventfd.
+# helgrind only models pthread primitives, so it reports that queue as racy.
+# Each entry matches the innermost frame only, so a race in anything these
+# functions call, such as the module's own task code, still surfaces.
+{
+   nginx-thread-pool-spinlock-worker-helgrind
+   Helgrind:Race
+   fun:ngx_spinlock
+   fun:ngx_thread_pool_handler
+}
+{
+   nginx-thread-pool-spinlock-thread-helgrind
+   Helgrind:Race
+   fun:ngx_spinlock
+   fun:ngx_thread_pool_cycle
+}
+{
+   nginx-thread-pool-done-queue-worker-helgrind
+   Helgrind:Race
+   fun:ngx_thread_pool_handler
+}
+{
+   nginx-thread-pool-done-queue-thread-helgrind
+   Helgrind:Race
+   fun:ngx_thread_pool_cycle
+}
+{
+   nginx-thread-pool-notify-thread-helgrind
+   Helgrind:Race
+   fun:ngx_epoll_notify
+}
+{
+   nginx-thread-pool-notify-worker-helgrind
+   Helgrind:Race
+   fun:ngx_epoll_notify_handler
+}
+{
+   nginx-thread-pool-exit-thread-helgrind
+   Helgrind:Race
+   fun:ngx_thread_pool_exit_handler
+   fun:ngx_thread_pool_cycle
+}
+{
+   nginx-thread-pool-exit-worker-helgrind
+   Helgrind:Race
+   fun:ngx_thread_pool_destroy
+}
+# The one handoff in the module: the completion handler reads the task result the
+# pool thread stored before it queued the task as done.
+{
+   coraza-thread-pool-result-helgrind
+   Helgrind:Race
+   fun:ngx_http_coraza_thread_event_handler
+   fun:ngx_thread_pool_handler
+}

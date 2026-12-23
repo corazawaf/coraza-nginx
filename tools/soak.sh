@@ -30,6 +30,7 @@
 #   tools/soak.sh <nginx-binary> [duration_seconds] [concurrency]
 #   USE_VALGRIND=1 tools/soak.sh <nginx-binary> 120 8
 #   USE_HELGRIND=1 tools/soak.sh <nginx-binary> 120 8
+#   SOAK_THREAD_POOL=1 tools/soak.sh <nginx-binary> 120 8   (coraza_thread_pool)
 #
 # Exit non-zero on ANY of: sanitizer error, valgrind/helgrind error, nginx
 # crash/non-clean exit, error-log alert/emerg, or a WAF verdict regression
@@ -76,6 +77,16 @@ if [ -f "$MODULE_SO" ]; then
     LOAD_MODULE_DIRECTIVE="load_module $MODULE_SO;"
 fi
 
+# SOAK_THREAD_POOL=1 runs the request-body phase in an nginx thread pool
+# (coraza_thread_pool), so the soak also drives the pool's post/complete path
+# and the inline fallback when the bounded queue is full.
+THREAD_POOL_MAIN=""
+THREAD_POOL_HTTP=""
+if [ "${SOAK_THREAD_POOL:-0}" = "1" ]; then
+    THREAD_POOL_MAIN="thread_pool coraza_soak threads=4 max_queue=16;"
+    THREAD_POOL_HTTP="coraza_thread_pool coraza_soak;"
+fi
+
 # In-config SecRules: block a URI-arg attack marker and a request-body
 # marker so both the header/URI path and the body-inspection path are
 # exercised. Benign traffic hits neither.
@@ -86,9 +97,11 @@ master_process on;
 worker_processes 4;
 error_log $WORK/logs/error.log info;
 pid $WORK/logs/nginx.pid;
+$THREAD_POOL_MAIN
 events { worker_connections 1024; }
 http {
     access_log off;
+    $THREAD_POOL_HTTP
     server {
         listen 127.0.0.1:18223;
         root $WORK/html;

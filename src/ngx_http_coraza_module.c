@@ -769,6 +769,26 @@ char *ngx_conf_set_transaction_id(ngx_conf_t *cf, ngx_command_t *cmd, void *conf
 	return NGX_CONF_OK;
 }
 
+static char *
+ngx_http_coraza_set_thread_pool(ngx_conf_t *cf, ngx_command_t *cmd, void *conf)
+{
+#if (NGX_THREADS)
+	ngx_http_coraza_conf_t *mcf = conf;
+	ngx_str_t              *value = cf->args->elts;
+
+	if (mcf->thread_pool != NGX_CONF_UNSET_PTR) {
+		return "is duplicate";
+	}
+	mcf->thread_pool = ngx_thread_pool_add(cf, &value[1]);
+	if (mcf->thread_pool == NULL) {
+		return NGX_CONF_ERROR;
+	}
+	return NGX_CONF_OK;
+#else
+	return "requires nginx built with --with-threads";
+#endif
+}
+
 static ngx_command_t ngx_http_coraza_commands[] = {
 	{ngx_string("coraza"),
 	 NGX_HTTP_LOC_CONF | NGX_HTTP_SRV_CONF | NGX_HTTP_MAIN_CONF | NGX_CONF_FLAG,
@@ -799,6 +819,12 @@ static ngx_command_t ngx_http_coraza_commands[] = {
 	 ngx_conf_set_flag_slot,
 	 NGX_HTTP_LOC_CONF_OFFSET,
 	 offsetof(ngx_http_coraza_conf_t, delay_response_headers),
+	 NULL},
+	{ngx_string("coraza_thread_pool"),
+	 NGX_HTTP_LOC_CONF | NGX_HTTP_SRV_CONF | NGX_HTTP_MAIN_CONF | NGX_CONF_TAKE1,
+	 ngx_http_coraza_set_thread_pool,
+	 NGX_HTTP_LOC_CONF_OFFSET,
+	 0,
 	 NULL},
 	ngx_null_command};
 
@@ -1033,6 +1059,9 @@ ngx_http_coraza_create_conf(ngx_conf_t *cf)
 	conf->waf = 0;
 	conf->pool = cf->pool;
 	conf->transaction_id = NGX_CONF_UNSET_PTR;
+#if (NGX_THREADS)
+	conf->thread_pool = NGX_CONF_UNSET_PTR;
+#endif
 
 	conf->rules = ngx_array_create(cf->pool, 4,
 								   sizeof(ngx_http_coraza_rule_entry_t));
@@ -1069,6 +1098,9 @@ ngx_http_coraza_merge_conf(ngx_conf_t *cf, void *parent, void *child)
 	ngx_conf_merge_value(c->delay_response_headers,
 						 p->delay_response_headers, 1);
 	ngx_conf_merge_ptr_value(c->transaction_id, p->transaction_id, NULL);
+#if (NGX_THREADS)
+	ngx_conf_merge_ptr_value(c->thread_pool, p->thread_pool, NULL);
+#endif
 	/*
 	 * Prepend parent rules to child rules — this produces the same rule
 	 * ordering as the old coraza_rules_merge() approach.

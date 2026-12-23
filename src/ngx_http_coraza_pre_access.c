@@ -47,6 +47,351 @@ static u_char ngx_http_coraza_request_body_file_chunk[
     NGX_HTTP_CORAZA_REQUEST_BODY_FILE_CHUNK_SIZE];
 
 
+#if (NGX_THREADS)
+/*
+ * coraza_thread_pool: submit and evaluate the request body in an nginx thread
+ * pool, so the worker's event loop keeps serving other requests meanwhile.
+ * The submission belongs in the task too: with SecRequestBodyLimitAction
+ * ProcessPartial, the append that reaches SecRequestBodyLimit evaluates all of
+ * phase 2 itself.
+ *
+ * The pool thread only calls the engine and reads the body, which nothing
+ * modifies while the request is blocked.  Everything that changes nginx state
+ * (pools, interventions, finalisation) stays on the worker.  As with
+ * ngx_http_copy_filter's aio threads, r->main->blocked keeps nginx from
+ * freeing the request while the task runs, and a timer on the task event
+ * keeps a gracefully exiting worker (reload, quit) alive until the task has
+ * completed.
+ */
+#define NGX_HTTP_CORAZA_THREAD_TIMEOUT  60000
+
+typedef struct {
+    coraza_transaction_t      tx;
+    ngx_http_request_body_t  *body;    /* NULL: nothing to submit */
+    u_char                   *chunk;   /* file read buffer, temp-file bodies */
+    int                       pret;
+} ngx_http_coraza_thread_ctx_t;
+
+
+/* Runs in the pool thread: whether the transaction is already interrupted. */
+static ngx_int_t
+ngx_http_coraza_thread_interrupted(coraza_transaction_t tx)
+{
+    coraza_intervention_t *it;
+
+    it = coraza_intervention(tx);
+    if (it == NULL) {
+        return 0;
+    }
+
+    coraza_free_intervention(it);
+    return 1;
+}
+
+
+/*
+ * Runs in the pool thread: submit an in-memory body.  Returns a
+ * coraza_result_t: CORAZA_INTERRUPTION stops the submission early.
+ */
+static int
+ngx_http_coraza_thread_append_bufs(ngx_http_coraza_thread_ctx_t *tc,
+    ngx_log_t *log)
+{
+    ngx_chain_t  *cl;
+    size_t        len;
+
+    for (cl = tc->body->bufs; cl; cl = cl->next) {
+        len = (size_t) (cl->buf->last - cl->buf->pos);
+
+        if (len > INT_MAX) {
+            ngx_log_error(NGX_LOG_ERR, log, 0,
+                "coraza: request body chunk too large to inspect");
+            return CORAZA_ERROR;
+        }
+
+        if (len > 0
+            && coraza_append_request_body(tc->tx, cl->buf->pos,
+                                          (int) len) != 0)
+        {
+            ngx_log_error(NGX_LOG_ERR, log, 0,
+                "coraza: failed to append request body chunk for inspection");
+            return CORAZA_ERROR;
+        }
+
+        if (ngx_http_coraza_thread_interrupted(tc->tx)) {
+            return CORAZA_INTERRUPTION;
+        }
+
+        if (cl->buf->last_buf) {
+            break;
+        }
+    }
+
+    return CORAZA_OK;
+}
+
+
+/*
+ * Runs in the pool thread: submit a file-buffered body, like
+ * ngx_http_coraza_append_request_body_file() but without touching the
+ * request, and with the task's own buffer instead of the per-worker one.
+ */
+static int
+ngx_http_coraza_thread_append_file(ngx_http_coraza_thread_ctx_t *tc,
+    ngx_log_t *log)
+{
+    ngx_file_t  file;
+    off_t       body_size;
+    off_t       offset;
+    size_t      size;
+    ssize_t     n;
+    int         rc;
+
+    body_size = tc->body->temp_file->file.offset;
+    if (body_size == 0) {
+        return CORAZA_OK;
+    }
+
+    if (body_size < 0) {
+        ngx_log_error(NGX_LOG_ERR, log, 0,
+            "coraza: invalid file-buffered request body size");
+        return CORAZA_ERROR;
+    }
+
+    ngx_memzero(&file, sizeof(ngx_file_t));
+    file.name = tc->body->temp_file->file.name;
+    file.log = log;
+    file.fd = ngx_open_file(file.name.data, NGX_FILE_RDONLY,
+                            NGX_FILE_OPEN, 0);
+
+    if (file.fd == NGX_INVALID_FILE) {
+        ngx_log_error(NGX_LOG_ERR, log, ngx_errno,
+            ngx_open_file_n " \"%V\" failed", &file.name);
+        return CORAZA_ERROR;
+    }
+
+    rc = CORAZA_OK;
+
+    for (offset = 0; offset < body_size; offset += n) {
+        size = (size_t) ngx_min(body_size - offset,
+            (off_t) NGX_HTTP_CORAZA_REQUEST_BODY_FILE_CHUNK_SIZE);
+
+        n = ngx_read_file(&file, tc->chunk, size, offset);
+        if (n == NGX_ERROR) {
+            rc = CORAZA_ERROR;
+            break;
+        }
+
+        if (n == 0) {
+            ngx_log_error(NGX_LOG_ERR, log, 0,
+                "coraza: file-buffered request body ended at %O of %O bytes",
+                offset, body_size);
+            rc = CORAZA_ERROR;
+            break;
+        }
+
+        if (coraza_append_request_body(tc->tx, tc->chunk, (int) n) != 0) {
+            ngx_log_error(NGX_LOG_ERR, log, 0,
+                "coraza: failed to append file-buffered request body chunk "
+                "for inspection");
+            rc = CORAZA_ERROR;
+            break;
+        }
+
+        if (ngx_http_coraza_thread_interrupted(tc->tx)) {
+            rc = CORAZA_INTERRUPTION;
+            break;
+        }
+    }
+
+    if (ngx_close_file(file.fd) == NGX_FILE_ERROR) {
+        ngx_log_error(NGX_LOG_ALERT, log, ngx_errno,
+            ngx_close_file_n " \"%V\" failed", &file.name);
+    }
+
+    return rc;
+}
+
+
+/*
+ * The task itself.  Logs only through the pool's log: the connection's log
+ * handler reads request state that belongs to the worker.
+ */
+static void
+ngx_http_coraza_thread_handler(void *data, ngx_log_t *log)
+{
+    ngx_http_coraza_thread_ctx_t *tc = data;
+
+    if (tc->body != NULL) {
+        tc->pret = tc->body->temp_file != NULL
+                   ? ngx_http_coraza_thread_append_file(tc, log)
+                   : ngx_http_coraza_thread_append_bufs(tc, log);
+
+        if (tc->pret != CORAZA_OK) {
+            return;
+        }
+    }
+
+    tc->pret = coraza_process_request_body(tc->tx);
+}
+
+
+static void
+ngx_http_coraza_thread_event_handler(ngx_event_t *ev)
+{
+    ngx_connection_t              *c;
+    ngx_http_request_t            *r;
+    ngx_http_coraza_ctx_t         *ctx;
+    ngx_thread_task_t             *task;
+    ngx_http_coraza_thread_ctx_t  *tc;
+    ngx_uint_t                     terminated;
+
+    r = ev->data;
+    c = r->connection;
+
+    if (ev->timedout) {
+        /*
+         * The task is still running.  Re-arm the timer instead of giving up:
+         * the transaction is in use by the pool thread, and without a pending
+         * timer a gracefully exiting worker would close the connection under
+         * it.
+         */
+        ngx_log_error(NGX_LOG_WARN, c->log, 0,
+                      "coraza: request body evaluation in the thread pool "
+                      "takes longer than %d ms",
+                      NGX_HTTP_CORAZA_THREAD_TIMEOUT);
+        ev->timedout = 0;
+        ngx_add_timer(ev, NGX_HTTP_CORAZA_THREAD_TIMEOUT);
+        return;
+    }
+
+    if (ev->timer_set) {
+        ngx_del_timer(ev);
+    }
+
+    task = (ngx_thread_task_t *) ((u_char *) ev
+                                  - offsetof(ngx_thread_task_t, event));
+    tc = task->ctx;
+
+    ngx_http_set_log_request(c->log, r);
+
+    r->main->blocked--;
+    r->aio = 0;
+
+    ctx = ngx_http_get_module_ctx(r, ngx_http_coraza_module);
+    if (ctx != NULL) {
+        ctx->phase2_pret = tc->pret;
+        ctx->phase2_pending = 0;
+        ctx->phase2_done = 1;
+    }
+
+    if (tc->chunk != NULL) {
+        (void) ngx_pfree(r->pool, tc->chunk);
+    }
+
+    /*
+     * If the main request was terminated meanwhile (e.g. the client went
+     * away), a waiting subrequest must not run on: nginx has installed its
+     * finalizer on the connection's active request only.  Before 1.25.4 nginx
+     * has no such flag, and subrequests are never posted.
+     */
+#if (nginx_version >= 1025004)
+    terminated = r->main->terminated;
+#else
+    terminated = 0;
+#endif
+
+    if (r->done || terminated) {
+        c->write->handler(c->write);
+    } else {
+        r->write_event_handler(r);
+        ngx_http_run_posted_requests(c);
+    }
+}
+
+
+/*
+ * Post the request-body phase to the location's thread pool, including the
+ * submission of body unless that is NULL.  NGX_DONE: the request resumes in
+ * ngx_http_coraza_thread_event_handler().  NGX_DECLINED: no pool, the pool's
+ * queue is full (max_queue), or a case that must stay inline; the caller does
+ * the same work inline, as without a pool.
+ */
+static ngx_int_t
+ngx_http_coraza_post_request_body_phase(ngx_http_coraza_ctx_t *ctx,
+    ngx_http_request_t *r, ngx_http_request_body_t *body)
+{
+    ngx_http_coraza_conf_t        *mcf;
+    ngx_thread_task_t             *task;
+    ngx_http_coraza_thread_ctx_t  *tc;
+
+    mcf = ngx_http_get_module_loc_conf(r, ngx_http_coraza_module);
+    if (mcf == NULL || mcf->thread_pool == NULL) {
+        return NGX_DECLINED;
+    }
+
+    /*
+     * An error_page re-entry stays inline: with body access it must yield
+     * before phase 2, a temp file's offset is not its size any more once the
+     * first pass has proxied the body, and an error page should not wait for
+     * unrelated tasks.
+     */
+    if (r->error_page) {
+        return NGX_DECLINED;
+    }
+
+#if (nginx_version < 1025004)
+    /*
+     * Without r->main->terminated the completion handler cannot tell that the
+     * main request is gone, so subrequests stay inline on these versions.
+     */
+    if (r != r->main) {
+        return NGX_DECLINED;
+    }
+#endif
+
+    task = ngx_thread_task_alloc(r->pool, sizeof(ngx_http_coraza_thread_ctx_t));
+    if (task == NULL) {
+        return NGX_DECLINED;
+    }
+    tc = task->ctx;
+    tc->tx = ctx->coraza_transaction;
+    tc->body = body;
+    tc->pret = CORAZA_ERROR;
+
+    if (body != NULL && body->temp_file != NULL) {
+        tc->chunk = ngx_palloc(r->pool,
+                               NGX_HTTP_CORAZA_REQUEST_BODY_FILE_CHUNK_SIZE);
+        if (tc->chunk == NULL) {
+            return NGX_DECLINED;
+        }
+    }
+
+    task->handler = ngx_http_coraza_thread_handler;
+    task->event.handler = ngx_http_coraza_thread_event_handler;
+    task->event.data = r;
+    task->event.log = r->connection->log;
+
+    if (ngx_thread_task_post(mcf->thread_pool, task) != NGX_OK) {
+        /* ngx_thread_task_post() has logged "thread pool queue overflow" */
+        if (tc->chunk != NULL) {
+            (void) ngx_pfree(r->pool, tc->chunk);
+        }
+        return NGX_DECLINED;
+    }
+
+    ngx_add_timer(&task->event, NGX_HTTP_CORAZA_THREAD_TIMEOUT);
+
+    ctx->phase2_pending = 1;
+    r->main->blocked++;
+    r->aio = 1;
+    r->write_event_handler = ngx_http_core_run_phases;
+
+    return NGX_DONE;
+}
+#endif
+
+
 /*
  * Finish the request-body phase after any body submission.  This must also run
  * when request-body access is off: Coraza still evaluates phase-2 rules on
@@ -59,7 +404,16 @@ ngx_http_coraza_process_request_body_phase(ngx_http_coraza_ctx_t *ctx,
     int pret;
     int ret;
 
+#if (NGX_THREADS)
+    if (ctx->phase2_done) {
+        pret = ctx->phase2_pret;
+    } else {
+        pret = coraza_process_request_body(ctx->coraza_transaction);
+    }
+    ctx->phase2_finished = 1;
+#else
     pret = coraza_process_request_body(ctx->coraza_transaction);
+#endif
     if (ngx_http_coraza_process_body_failed(pret))
     {
         /*
@@ -257,6 +611,18 @@ ngx_http_coraza_pre_access_handler(ngx_http_request_t *r)
         return NGX_DECLINED;
     }
 
+#if (NGX_THREADS)
+    if (ctx->phase2_pending) {
+        return NGX_DONE;  /* woken up while the thread still runs */
+    }
+    if (ctx->phase2_done && !ctx->phase2_finished) {
+        return ngx_http_coraza_process_request_body_phase(ctx, r);
+    }
+    if (ctx->phase2_finished) {
+        return NGX_DECLINED;
+    }
+#endif
+
     if (ctx->waiting_more_body == 1)
     {
         dd("waiting for more data before proceed. / count: %d",
@@ -284,6 +650,13 @@ ngx_http_coraza_pre_access_handler(ngx_http_request_t *r)
         if (!ngx_http_coraza_is_request_body_accessible(
                 ctx->coraza_transaction))
         {
+#if (NGX_THREADS)
+            if (ngx_http_coraza_post_request_body_phase(ctx, r, NULL)
+                == NGX_DONE)
+            {
+                return NGX_DONE;
+            }
+#endif
             return ngx_http_coraza_process_request_body_phase(ctx, r);
         }
 
@@ -345,6 +718,14 @@ ngx_http_coraza_pre_access_handler(ngx_http_request_t *r)
          * SecRequestBodyLimit, phase 2 evaluated twice).
          */
         ctx->body_submitted = 1;
+
+#if (NGX_THREADS)
+        if (ngx_http_coraza_post_request_body_phase(ctx, r, r->request_body)
+            == NGX_DONE)
+        {
+            return NGX_DONE;
+        }
+#endif
 
         ngx_chain_t *chain = r->request_body->bufs;
 

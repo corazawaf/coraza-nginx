@@ -72,6 +72,12 @@ make modules
 
 The Debian package build sets its own CFLAGS and does not need this flag.
 
+If nginx is built with `--with-threads`, build the module with it too:
+[coraza_thread_pool](#coraza_thread_pool) needs it. Such a module does not load
+into an nginx built without `--with-threads`, even if the directive is not
+used and both are built `--with-compat`: `load_module` fails with an undefined
+symbol such as `ngx_thread_task_alloc`. `nginx -V` shows how nginx was built.
+
 Further information about nginx third-party add-ons support are available here:
 http://wiki.nginx.org/3rdPartyModules
 
@@ -99,7 +105,7 @@ sets `-ldl` for you on Linux/macOS.
 # Usage
 
 coraza for nginx extends your nginx configuration directives.
-It adds five new directives:
+It adds six new directives:
 
 coraza
 ------
@@ -241,6 +247,51 @@ content at all (`HEAD` requests, `204`, `304`, and responses a handler marks
 header-only such as a WebDAV `PUT`) are never delayed: phase 4 runs on their
 headers before they go out, in both modes of this directive, since no body
 ever follows them.
+
+## coraza_thread_pool
+**syntax:** *coraza_thread_pool name*
+
+**context:** *http, server, location*
+
+**default:** *none*
+
+Submits and evaluates the request body (phase 2) in the named nginx
+[thread pool](https://nginx.org/en/docs/ngx_core_module.html#thread_pool)
+instead of in the worker's event loop. Without it, the worker serves nothing
+else while the rules evaluate a body, so every other request on that worker
+waits; with large JSON or form bodies and CRS that can take tens of
+milliseconds per request. With a pool, the worker keeps serving other
+requests, and one worker can evaluate several bodies at once while all
+threads share the worker's single copy of the rules. Requires nginx built with
+`--with-threads`. Phase 1 and the response phases still run in the worker, as
+do error pages and, before nginx 1.25.4, subrequests.
+
+```nginx
+thread_pool coraza threads=4 max_queue=16;
+
+http {
+    coraza on;
+    coraza_rules_file /etc/nginx/coraza.conf;
+    coraza_thread_pool coraza;
+}
+```
+
+Set `max_queue` on the pool. nginx's default is 65536 waiting tasks, and every
+queued request keeps its transaction and its body in memory. Under overload,
+or when clients give up waiting, requests then pile up inside the worker
+instead of in the kernel's listen backlog, as they would without the pool. With
+a small `max_queue`, a request that finds the queue full is evaluated in the
+worker as without the pool; nginx logs `thread pool "coraza" queue overflow`
+at `error` level each time that happens. A queue of a few times the number of
+threads is a reasonable start.
+
+The pool's threads run on the worker's CPUs. If `worker_cpu_affinity` pins each
+worker to a single CPU, the worker still stays responsive, but bodies are not
+evaluated in parallel and take somewhat longer than without the pool. Give
+each worker several CPUs, or leave the affinity unset, to gain throughput.
+
+A worker that exits gracefully (`nginx -s reload` or `quit`) waits for its
+pending evaluations to finish before it closes their connections.
 
 ## Response headers seen by phase 3
 
