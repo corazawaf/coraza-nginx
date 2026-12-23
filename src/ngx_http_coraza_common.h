@@ -96,6 +96,10 @@ typedef struct {
     unsigned headers_delayed:1;
     unsigned response_body_processable:1; /* body inspection needed for this tx */
     unsigned response_phase4_done:1;      /* phase 4 finalised in the header filter */
+    unsigned phase2_pending:1;   /* request-body phase running in the thread pool */
+    unsigned phase2_done:1;      /* thread finished, phase2_pret holds its result */
+    unsigned phase2_finished:1;  /* result has been acted on */
+    int      phase2_pret;
 } ngx_http_coraza_ctx_t;
 
 
@@ -131,6 +135,11 @@ typedef struct {
     ngx_flag_t                 delay_response_headers;
 
     ngx_http_complex_value_t  *transaction_id;
+
+#if (NGX_THREADS)
+    /* coraza_thread_pool: run the request-body phase in this thread pool */
+    ngx_thread_pool_t         *thread_pool;
+#endif
 } ngx_http_coraza_conf_t;
 
 
